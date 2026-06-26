@@ -81,6 +81,9 @@ python demo.py
 
 # Run the ranker test cases
 python test_ranker.py
+
+# Measure per-keystroke ranking latency (simulates real typing, k=50)
+python benchmarks/bench_latency.py
 ```
 
 > The demo uses Python's `curses`, which works on macOS and Linux. On Windows,

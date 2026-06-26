@@ -1,0 +1,29 @@
+# Compiled C++ extension (platform/Python-version specific — rebuild with setup.py)
+*.so
+*.pyd
+
+# Compiled C++ test/demo executables (rebuild from src/*.cpp)
+/bigram
+/trie
+/tokenizer
+src/bigram_test
+src/trie_test
+src/tokenizer
+
+# C/C++ build artifacts
+build/
+*.o
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / OS / tooling
+.DS_Store
+.claude/
+.vscode/
+.idea/
+
+# One-off investigative scripts
+scratch.py

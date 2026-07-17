@@ -33,6 +33,19 @@ prefix match is trusted more. Words missing from a given model fall back to a
 smoothed `1 / (total + 1)` probability, and the blend re-normalizes when the
 Bigram model has no information about the previous word.
 
+### Architecture
+
+```text
+data/corpus.txt
+  |---> C++ Trie -------- candidates + counts ----\
+  |---> C++ Bigram ------ candidates + counts -----+---> ranker.py ---> demo.py
+  `---> train_lstm.py ---> char_lstm.pt ---> scores only /
+```
+
+The Trie and Bigram define the candidate universe. The LSTM never generates
+words; it only re-ranks known candidates before the final suggestions are
+displayed.
+
 ## Project structure
 
 ```
@@ -59,31 +72,45 @@ Bigram model has no information about the previous word.
 
 ## Setup
 
-Requires Python 3.9+ and a C++17 compiler (clang or g++).
+Requires Python 3.9+ and a C++17 compiler (clang or g++). The known-good
+development environment is framework Python 3.13.7 on macOS.
+
+Run every command below from the repository root. The current scripts resolve
+`data/` and `models/` relative to the working directory.
 
 ```bash
-# 1. Install Python dependencies
-pip install -r requirements.txt
+# Install dependencies using the same interpreter used for the build
+python3 -m pip install -r requirements.txt
 
-# 2. Build the C++ extension (Trie + Bigram) in place
-python setup.py build_ext --inplace
+# Build the C++ extension (Trie + Bigram) in place
+python3 setup.py build_ext --inplace
 ```
 
-Step 2 compiles `src/*.cpp` into an `autocomplete_cpp` module next to the Python
-files. The compiled binary is platform- and Python-version-specific, so it is
-**not** committed — you build it once locally.
+The build compiles `src/trie.cpp`, `src/bigram.cpp`, and `src/bindings.cpp` into
+an `autocomplete_cpp` module next to the Python files. The compiled binary is
+platform- and Python-version-specific, so it is **not** committed.
+
+The equivalent direct macOS build command is:
+
+```bash
+clang++ -O3 -Wall -shared -std=c++17 \
+  $(python3 -m pybind11 --includes) \
+  src/trie.cpp src/bigram.cpp src/bindings.cpp \
+  -undefined dynamic_lookup \
+  -o "autocomplete_cpp$(python3-config --extension-suffix)"
+```
 
 ## Running
 
 ```bash
 # Live demo — type and watch suggestions update (press ESC to quit)
-python demo.py
+python3 demo.py
 
 # Run the ranker test cases
-python test_ranker.py
+python3 test_ranker.py
 
 # Measure per-keystroke ranking latency (simulates real typing, k=50)
-python benchmarks/bench_latency.py
+python3 benchmarks/bench_latency.py
 ```
 
 > The demo uses Python's `curses`, which works on macOS and Linux. On Windows,
@@ -95,7 +122,7 @@ runs immediately after the build step above.
 ## Retraining the LSTM (optional)
 
 ```bash
-python notebooks/train_lstm.py
+python3 notebooks/train_lstm.py
 ```
 
 This reads `data/corpus.txt`, trains the character-level LSTM, and overwrites

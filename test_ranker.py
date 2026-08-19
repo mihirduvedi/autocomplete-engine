@@ -1,115 +1,144 @@
-import torch
-import torch.nn as nn
-import math
+from engine import AutocompleteEngine
+from ranker import get_bigram_scores, rank_candidates, top_n
 
-import autocomplete_cpp
-from ranker import build_trie, build_bigrams, rank_candidates, top_n, get_bigram_scores
 
-CORPUS_PATH = "data/corpus.txt"
+engine = AutocompleteEngine()
 
-# --- CharLSTM architecture, copied from notebooks/train_lstm.py ---
-class CharLSTM(nn.Module):
-    def __init__(self, vocab_size, embed_size=64, hidden_size=256, num_layers=2):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_size)
-        self.lstm = nn.LSTM(embed_size, hidden_size, num_layers, batch_first=True)
-        self.fc = nn.Linear(hidden_size, vocab_size)
 
-    def forward(self, x, hidden=None):
-        x = self.embedding(x)
-        out, hidden = self.lstm(x, hidden)
-        out = self.fc(out)
-        return out, hidden
+def rank(previous_word, previous_chars, current_word_prefix, k=50):
+    return rank_candidates(
+        previous_word,
+        previous_chars,
+        current_word_prefix,
+        engine.trie,
+        engine.bigrams,
+        engine.model,
+        engine.char_to_idx,
+        k=k,
+    )
 
-# --- Rebuild char_to_idx from the corpus, exactly as training did ---
-text = open(CORPUS_PATH, 'r', encoding='utf-8').read()
-chars = sorted(list(set(text)))
-vocab_size = len(chars)
-char_to_idx = {ch: i for i, ch in enumerate(chars)}
 
-# --- Reconstruct the model architecture, then load trained weights ---
-model = CharLSTM(vocab_size)
-model.load_state_dict(torch.load('models/char_lstm.pt'))
-model.eval()
+def print_ranked(label, scores, n=10):
+    print(label)
+    for word, score in top_n(scores, n=n):
+        print(f"  {word}: {score:.4f}")
 
-# --- Build Trie and Bigrams from the real corpus ---
-trie = build_trie(CORPUS_PATH)
-bigrams = build_bigrams(CORPUS_PATH)
 
-# --- Test 1: clean case ---
-previous_word = "mr"
-previous_chars = "mr darcy was very pr"
-current_word_prefix = "pr"
+# Test 1: ordinary current-word completion.
+previous_word = "and"
+previous_chars = "pride and pre"
+current_word_prefix = "pre"
 
-scores = rank_candidates(previous_word, previous_chars, current_word_prefix,
-                          trie, bigrams, model, char_to_idx, k=50)
+scores = rank(
+    previous_word,
+    previous_chars,
+    current_word_prefix,
+)
+print_ranked(
+    f"Candidates for prefix '{current_word_prefix}' after '{previous_word}':",
+    scores,
+)
 
-print(f"Candidates for prefix '{current_word_prefix}' after '{previous_word}':")
-for word, score in top_n(scores, n=10):
-    print(f"  {word}: {score:.4f}")
 
-# --- Test 2: edge case — previous_word never seen in corpus (total == 0) ---
-print("\n--- Edge case: previous_word never seen in corpus ---")
+# Test 2: the previous word is unseen, so Bigram weight redistributes.
 previous_word_unseen = "qzxw"
-previous_chars_edge = "the qzxw pr"
-current_word_prefix = "pr"
+previous_chars_unseen = "the qzxw pr"
+current_word_prefix_unseen = "pr"
 
-scores_edge = rank_candidates(previous_word_unseen, previous_chars_edge, current_word_prefix,
-                               trie, bigrams, model, char_to_idx, k=50)
+scores_unseen = rank(
+    previous_word_unseen,
+    previous_chars_unseen,
+    current_word_prefix_unseen,
+)
+print_ranked(
+    "\nCandidates after unseen previous word "
+    f"'{previous_word_unseen}':",
+    scores_unseen,
+)
 
-print(f"Candidates for prefix '{current_word_prefix}' after unseen word '{previous_word_unseen}':")
-for word, score in top_n(scores_edge, n=10):
-    print(f"  {word}: {score:.4f}")
 
-# --- Test 3: edge case — Trie topK truncation, word pulled in via Bigram ---
-print("\n--- Edge case: Trie topK truncation, word pulled in via Bigram ---")
-previous_word_common = "of"
-previous_chars_edge2 = "it was the talk of th"
-current_word_prefix_edge2 = "th"
+# Test 3: a small Trie cap can still be supplemented by Bigram candidates.
+previous_word_truncated = "of"
+previous_chars_truncated = "it was the talk of th"
+current_word_prefix_truncated = "th"
 
-scores_edge2 = rank_candidates(previous_word_common, previous_chars_edge2, current_word_prefix_edge2,
-                                trie, bigrams, model, char_to_idx, k=5)
+scores_truncated = rank(
+    previous_word_truncated,
+    previous_chars_truncated,
+    current_word_prefix_truncated,
+    k=5,
+)
+print_ranked(
+    "\nCandidates with k=5 for prefix "
+    f"'{current_word_prefix_truncated}' after '{previous_word_truncated}':",
+    scores_truncated,
+    n=15,
+)
 
-print(f"Candidates for prefix '{current_word_prefix_edge2}' after '{previous_word_common}' (k=5):")
-for word, score in top_n(scores_edge2, n=15):
-    print(f"  {word}: {score:.4f}")
+for word in ["thorough", "though", "the"]:
+    print(f"{word}: count = {engine.trie.getCount(word)}")
 
-for w in ["thorough", "though", "the"]:
-    print(f"{w}: count = {trie.getCount(w)}")
 
-# --- Test 4: edge case — Bigram has data for previous_word, but a candidate word never followed it ---
-print("\n--- Edge case: Bigram has data for previous_word, but a candidate word never followed it ---")
-previous_word_3 = "very"
-previous_chars_edge3 = "she was very pr"
-current_word_prefix_edge3 = "pr"
+# Test 4: known previous word, but some Trie candidates never followed it.
+previous_word_sparse = "very"
+previous_chars_sparse = "she was very pr"
+current_word_prefix_sparse = "pr"
 
-scores_edge3 = rank_candidates(previous_word_3, previous_chars_edge3, current_word_prefix_edge3,
-                                trie, bigrams, model, char_to_idx, k=50)
+scores_sparse = rank(
+    previous_word_sparse,
+    previous_chars_sparse,
+    current_word_prefix_sparse,
+)
+print_ranked(
+    "\nCandidates where Bigram data is sparse for "
+    f"'{previous_word_sparse}':",
+    scores_sparse,
+)
 
-print(f"Candidates for prefix '{current_word_prefix_edge3}' after '{previous_word_3}':")
-for word, score in top_n(scores_edge3, n=10):
-    print(f"  {word}: {score:.4f}")
+bigram_counts_sparse = get_bigram_scores(
+    previous_word_sparse,
+    current_word_prefix_sparse,
+    engine.bigrams,
+)
+print(
+    f"\nFiltered Bigram total for '{previous_word_sparse}': "
+    f"{sum(bigram_counts_sparse.values())}"
+)
+print(f"Matching followers: {len(bigram_counts_sparse)}")
+for word in ["proud", "pretty", "present"]:
+    print(
+        f"  '{word}' count following '{previous_word_sparse}': "
+        f"{bigram_counts_sparse.get(word, 0)}"
+    )
 
-bigram_counts_3 = bigrams["very"] if "very" in bigrams else {}
-print(f"\nbigram_total for 'very': {sum(bigram_counts_3.values())}")
-print(f"distinct words following 'very': {len(bigram_counts_3)}")
-for w in ["proud", "pretty", "present"]:
-    print(f"  '{w}' count following 'very': {bigram_counts_3.get(w, 0)}")
 
-# --- Test 5: edge case — Bigram cap engages with close-count candidates (not one dominant winner) ---
-print("\n--- Edge case: Bigram cap with closely-competing candidates ---")
-previous_word_5 = "and"
-previous_chars_edge5 = "she stayed with her sister and a"
-current_word_prefix_edge5 = "a"
+# Test 5: Bigram cap with several close-count candidates.
+previous_word_capped = "and"
+previous_chars_capped = "she stayed with her sister and a"
+current_word_prefix_capped = "a"
 
-scores_edge5 = rank_candidates(previous_word_5, previous_chars_edge5, current_word_prefix_edge5,
-                                trie, bigrams, model, char_to_idx, k=50)
+scores_capped = rank(
+    previous_word_capped,
+    previous_chars_capped,
+    current_word_prefix_capped,
+)
+print_ranked(
+    "\nCandidates with k=50 for prefix "
+    f"'{current_word_prefix_capped}' after '{previous_word_capped}':",
+    scores_capped,
+)
 
-print(f"Candidates for prefix '{current_word_prefix_edge5}' after '{previous_word_5}' (k=50):")
-for word, score in top_n(scores_edge5, n=10):
-    print(f"  {word}: {score:.4f}")
-
-bigram_counts_5 = get_bigram_scores(previous_word_5, current_word_prefix_edge5, bigrams)
-print(f"\ntotal filtered candidates: {len(bigram_counts_5)}, true total: {sum(bigram_counts_5.values())}")
-for w in ["as", "a", "after", "at", "all", "aunt"]:
-    print(f"  '{w}' count following 'and': {bigram_counts_5.get(w, 0)}")
+bigram_counts_capped = get_bigram_scores(
+    previous_word_capped,
+    current_word_prefix_capped,
+    engine.bigrams,
+)
+print(
+    f"\nFiltered candidates: {len(bigram_counts_capped)}, "
+    f"true total: {sum(bigram_counts_capped.values())}"
+)
+for word in ["as", "a", "after", "at", "all", "aunt"]:
+    print(
+        f"  '{word}' count following '{previous_word_capped}': "
+        f"{bigram_counts_capped.get(word, 0)}"
+    )

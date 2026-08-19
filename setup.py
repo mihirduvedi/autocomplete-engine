@@ -8,7 +8,7 @@ extension via pybind11. Build it in place with:
     python setup.py build_ext --inplace
 
 That produces an `autocomplete_cpp.*.so` (Linux/macOS) or `.pyd` (Windows)
-next to this file, which `ranker.py`, `demo.py`, and `test_ranker.py` import.
+next to this file. `ranker.py` imports it for the engine and its consumers.
 """
 from pybind11.setup_helpers import Pybind11Extension, build_ext
 from setuptools import setup

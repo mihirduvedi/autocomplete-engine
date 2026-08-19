@@ -1,115 +1,138 @@
 import curses
+import string
+import textwrap
 import time
-import torch
-import torch.nn as nn
-import math
 
-import autocomplete_cpp
-from ranker import build_trie, build_bigrams, rank_candidates, top_n, tokenize
+from engine import AutocompleteEngine
 
-CORPUS_PATH = "data/corpus.txt"
+engine = AutocompleteEngine()
 
-# --- CharLSTM architecture, copied from notebooks/train_lstm.py ---
-# (must match exactly what the saved state_dict was trained with)
-class CharLSTM(nn.Module):
-    def __init__(self, vocab_size, embed_size=64, hidden_size=256, num_layers=2):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_size)
-        self.lstm = nn.LSTM(embed_size, hidden_size, num_layers, batch_first=True)
-        self.fc = nn.Linear(hidden_size, vocab_size)
+MAX_DISPLAYED_SUGGESTIONS = 5
+RESERVED_OUTPUT_ROWS = MAX_DISPLAYED_SUGGESTIONS + 3
 
-    def forward(self, x, hidden=None):
-        x = self.embedding(x)
-        out, hidden = self.lstm(x, hidden)
-        out = self.fc(out)
-        return out, hidden
 
-# --- Rebuild char_to_idx from the corpus, exactly as training did ---
-text = open(CORPUS_PATH, 'r', encoding='utf-8').read()
-chars = sorted(list(set(text)))
-vocab_size = len(chars)
-char_to_idx = {ch: i for i, ch in enumerate(chars)}
+def wrap_input_text(typed, terminal_width):
+    """Wrap complete words while keeping the active text within the terminal."""
+    usable_width = max(1, terminal_width - 1)
+    display_text = f"Type: {typed}"
+    content_without_trailing_spaces = display_text.rstrip(" ")
+    trailing_spaces = display_text[len(content_without_trailing_spaces):]
 
-# --- Reconstruct the model architecture, then load trained weights ---
-model = CharLSTM(vocab_size)
-model.load_state_dict(torch.load('models/char_lstm.pt'))
-model.eval()
+    wrapped_lines = textwrap.wrap(
+        content_without_trailing_spaces,
+        width=usable_width,
+        expand_tabs=False,
+        replace_whitespace=False,
+        drop_whitespace=True,
+        break_long_words=False,
+        break_on_hyphens=False,
+    ) or [""]
 
-# --- Build Trie and Bigrams from the real corpus ---
-trie = build_trie(CORPUS_PATH)
-bigrams = build_bigrams(CORPUS_PATH)
+    wrapped_lines = [
+        line if len(line) <= usable_width else line[-usable_width:]
+        for line in wrapped_lines
+    ]
+
+    while trailing_spaces:
+        available_width = usable_width - len(wrapped_lines[-1])
+        if available_width == 0:
+            wrapped_lines.append("")
+            available_width = usable_width
+
+        spaces_to_add = min(available_width, len(trailing_spaces))
+        wrapped_lines[-1] += trailing_spaces[:spaces_to_add]
+        trailing_spaces = trailing_spaces[spaces_to_add:]
+
+    return wrapped_lines
+
+
+def accept_suggestion(typed, suggestions, selected_index=0):
+    """Replace the unfinished word with the selected suggestion and add a space."""
+    if not suggestions:
+        return typed
+
+    selected_word, _ = suggestions[selected_index]
+    word_start = len(typed)
+
+    while word_start > 0:
+        previous_character = typed[word_start - 1]
+        if previous_character.isspace() or previous_character in string.punctuation:
+            break
+        word_start -= 1
+
+    return f"{typed[:word_start]}{selected_word} "
 
 
 # --- Demo render loop ---
 def run_demo(stdscr):
     curses.curs_set(1)
     stdscr.nodelay(False)
+    stdscr.keypad(True)
 
-    typed = ""        # everything typed so far, raw, as it appears on screen
-    last_scores = {}  # cache from the most recent rank_candidates call
+    typed = ""  # everything typed so far, raw, as it appears on screen
+    last_suggestions = []  # cache from the most recent engine.suggest call
+    selected_index = 0
 
     while True:
         stdscr.clear()
         height, width = stdscr.getmaxyx()
 
-        # NEW this session: only show the tail end of what's typed, so a
-        # long/runaway line (e.g. a stuck key) can never wrap past row 0
-        # and collide with the suggestion rows below it.
-        display_text = f"Type: {typed}"
-        if len(display_text) > width - 1:
-            display_text = display_text[-(width - 1):]
-        stdscr.addstr(0, 0, display_text)
+        wrapped_input = wrap_input_text(typed, width)
+        input_row_capacity = max(1, height - RESERVED_OUTPUT_ROWS)
+        visible_input = wrapped_input[-input_row_capacity:]
 
-        # tokenize() lowercases and strips punctuation, same as the corpus
-        # was processed with — keeps the demo consistent with how the
-        # Trie/Bigram/LSTM were all built and trained.
-        words_so_far = tokenize(typed)
+        for row, line in enumerate(visible_input):
+            stdscr.addstr(row, 0, line)
 
-        # tokenize() drops empty/punctuation-only tokens entirely, so unlike
-        # the old typed.split(" "), the last "word" here only exists once
-        # an actual letter has been typed for it.
-        if typed.endswith(" ") or typed == "":
-            current_word_prefix = ""
-            previous_word = words_so_far[-1] if words_so_far else ""
-        else:
-            current_word_prefix = words_so_far[-1] if words_so_far else ""
-            previous_word = words_so_far[-2] if len(words_so_far) > 1 else ""
+        suggestion_start_row = len(visible_input) + 1
 
-        # Previously: `if current_word_prefix:` skipped suggestions entirely
-        # when empty. Now: also try when there's a previous_word to lean on,
-        # even with no prefix typed yet — covers "just hit space, no letters
-        # typed for the next word yet." The empty-prefix Trie-vs-Bigram
-        # priority logic itself lives in ranker.py's get_candidates, not here.
-        if current_word_prefix or previous_word:
-            # Only re-run the full ranker when the prefix actually changed
-            # since the last keystroke (e.g. not on a redundant repaint).
-            # This doesn't change the per-keystroke cost when typing
-            # forward — it still re-ranks on every new character — but
-            # avoids paying it again for repeated/no-op key events.
-            cache_key = (previous_word, typed, current_word_prefix)
+        if typed:
+            # Only ask the engine again when the typed text changes. This
+            # preserves per-keystroke updates while avoiding repeated work
+            # during redundant repaints or no-op key events.
+            cache_key = typed
             if cache_key != run_demo.last_key:
-                # NEW this session: time the actual rank_candidates call,
-                # so "feels slow" can be checked against real numbers
-                # instead of guessed at.
+                # Time the public facade call so perceived latency can be
+                # compared with the actual end-to-end ranking time.
                 start = time.time()
-                last_scores = rank_candidates(previous_word, typed, current_word_prefix,
-                                               trie, bigrams, model, char_to_idx, k=50)
+                last_suggestions = engine.suggest(typed, n=5)
+                selected_index = 0
                 elapsed = time.time() - start
                 run_demo.last_key = cache_key
                 run_demo.last_elapsed = elapsed
 
-            suggestions = top_n(last_scores, n=5)
-            for i, (word, score) in enumerate(suggestions):
-                stdscr.addstr(2 + i, 2, f"{word}  ({score:.2f})")
+            for i, (word, score) in enumerate(last_suggestions):
+                suggestion_row = suggestion_start_row + i
+                if suggestion_row >= height:
+                    break
 
-            # NEW this session: show timing for the most recent actual
-            # rank_candidates call. Row 8 assumes suggestions (rows 2-6 for
-            # n=5) never reach that far — true now, but would need to move
-            # if n is ever increased.
+                style = curses.A_REVERSE if i == selected_index else curses.A_NORMAL
+                suggestion_text = f"{word}  ({score:.2f})"
+                stdscr.addstr(
+                    suggestion_row,
+                    2,
+                    suggestion_text[:max(0, width - 3)],
+                    style,
+                )
+
             if hasattr(run_demo, "last_elapsed"):
-                stdscr.addstr(8, 2, f"[last rank_candidates: {run_demo.last_elapsed*1000:.0f}ms]")
+                elapsed_ms = run_demo.last_elapsed * 1000
+                timing_row = (
+                    suggestion_start_row
+                    + MAX_DISPLAYED_SUGGESTIONS
+                    + 1
+                )
+                if timing_row < height:
+                    timing_text = f"[last suggest: {elapsed_ms:.0f}ms]"
+                    stdscr.addstr(
+                        timing_row,
+                        2,
+                        timing_text[:max(0, width - 3)],
+                    )
         else:
             run_demo.last_key = None
+            last_suggestions = []
+            selected_index = 0
 
         stdscr.refresh()
 
@@ -118,8 +141,18 @@ def run_demo(stdscr):
             break
         elif ch in (curses.KEY_BACKSPACE, 127, 8):
             typed = typed[:-1]
-        elif ch == ord(' '):
-            typed += ' '
+        elif ch == curses.KEY_UP and last_suggestions:
+            selected_index = max(0, selected_index - 1)
+        elif ch == curses.KEY_DOWN and last_suggestions:
+            selected_index = min(len(last_suggestions) - 1, selected_index + 1)
+        elif ch in (curses.KEY_ENTER, 10, 13):
+            typed = accept_suggestion(
+                typed,
+                last_suggestions,
+                selected_index,
+            )
+        elif ch == ord(" "):
+            typed += " "
         elif 32 <= ch <= 126:
             typed += chr(ch)
 

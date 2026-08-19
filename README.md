@@ -1,96 +1,139 @@
 # Autocomplete Engine
 
-A hybrid word-autocomplete system that blends three independent models into a
-single ranking:
+A hybrid word-autocomplete system that combines three models:
 
-1. **Trie** (C++) — prefix matching with per-word frequency counts.
-2. **Bigram model** (C++) — "what word usually follows the previous word?"
-3. **Character-level LSTM** (PyTorch) — learned character transition patterns,
-   scoring how plausible a candidate word is given the characters typed so far.
+1. **Trie** (C++) — prefix matches with per-word frequency counts.
+2. **Bigram model** (C++) — words observed after the previous word.
+3. **Character LSTM** (PyTorch) — character-level plausibility conditioned on
+   the latest 100 typed characters.
 
-A hybrid ranker ([`ranker.py`](ranker.py)) normalizes each model's output into
-log-probabilities, blends them with prefix-length-dependent weights, and returns
-a single ranked candidate list. A live terminal demo ([`demo.py`](demo.py))
-shows suggestions update as you type.
+`AutocompleteEngine` is the public facade. It loads the model and its persisted
+character vocabulary, builds the Trie and Bigram data once, parses typed text,
+and returns one ranked suggestion list:
 
-All models are trained/built from a single corpus: Jane Austen's *Pride and
-Prejudice* (public domain, via Project Gutenberg).
+```python
+from engine import AutocompleteEngine
 
-## How it works
-
-The ranker gathers candidate words from the Trie (by prefix) and the Bigram
-model (by previous word), then scores every candidate under all three models:
-
-- **Trie score** — `log(count(word) / total)` over the candidate set.
-- **Bigram score** — `log(count(prev → word) / total followers of prev)`.
-- **LSTM score** — sum of per-character log-probabilities for the candidate's
-  characters, conditioned on everything typed so far.
-
-The three log-probabilities are combined in a weighted sum. The weights shift
-with how much prefix has been typed (`compute_weights`): with little or no
-prefix, the Bigram and LSTM dominate; as the prefix grows, the Trie's exact
-prefix match is trusted more. Words missing from a given model fall back to a
-smoothed `1 / (total + 1)` probability, and the blend re-normalizes when the
-Bigram model has no information about the previous word.
-
-### Architecture
-
-```text
-data/corpus.txt
-  |---> C++ Trie -------- candidates + counts ----\
-  |---> C++ Bigram ------ candidates + counts -----+---> ranker.py ---> demo.py
-  `---> train_lstm.py ---> char_lstm.pt ---> scores only /
+engine = AutocompleteEngine()
+suggestions = engine.suggest("mr dar", n=5)
 ```
 
-The Trie and Bigram define the candidate universe. The LSTM never generates
-words; it only re-ranks known candidates before the final suggestions are
-displayed.
+All three models use Jane Austen's *Pride and Prejudice* from Project Gutenberg.
+
+## How ranking works
+
+For each call to `suggest(text, n=5)`, the engine:
+
+1. Separates the immediately previous word from the unfinished current prefix.
+2. Collects up to `candidate_limit=50` candidates from the Trie and Bigram
+   model.
+3. Removes a candidate exactly equal to the typed prefix because accepting it
+   would add no characters.
+4. Scores each remaining full candidate under all available models.
+5. Filters candidates that would repeat an earlier three-word sequence in the
+   recent context.
+6. Returns the best `n` `(word, score)` tuples.
+
+The internal candidate limit and returned result count are intentionally
+separate. A broad candidate pool gives the hybrid ranker more words to compare
+before the public API truncates the display list.
+
+### Component scores
+
+- **Trie:** `log(count(word) / total)` over the candidate set. A candidate
+  missing from the Trie receives a smoothed fallback.
+- **Bigram:** `log(count(previous → word) / total matching followers)`. Capping
+  the candidate dictionary does not cap this denominator. An exact-prefix
+  no-op candidate is not returned, but its observed count remains real
+  probability mass in the denominator.
+- **LSTM:** mean per-character log probability for only the untyped suffix. For
+  typed prefix `"pre"` and candidate `"prejudice"`, the full word remains the
+  score key while the LSTM scores `"judice"` after the existing context. The
+  mean avoids automatically penalizing longer candidates merely for containing
+  more characters. The latest 100 context characters are encoded once per
+  suggestion call, and the resulting hidden state is reused across candidate
+  suffixes so latency does not grow with the full session history.
+
+User-entered context characters absent from the trained vocabulary are replaced
+one-for-one with spaces before LSTM scoring. Corpus-derived candidate suffixes
+remain strict because they must match the model's persisted vocabulary.
+
+### Weights
+
+With an empty prefix, the engine is predicting a new word and uses:
+
+```text
+Trie: 0.0    Bigram: 0.8    LSTM: 0.2
+```
+
+As a prefix grows, Trie weight increases to a maximum of `0.8`; the remaining
+weight is split between Bigram and LSTM. If Bigram provides no useful comparison
+because the previous word is unseen or no follower matches the prefix, its
+weight redistributes across Trie and LSTM.
+
+The weighted sum is a ranking score, not a calibrated probability.
+
+## Architecture
+
+```text
+                         models/char_vocab.json
+                         models/char_lstm.pt
+                                  |
+data/corpus.txt                  LSTM
+     |                            |
+     +--> C++ Trie -----+         |
+     +--> C++ Bigram ---+--> AutocompleteEngine.suggest(text, n)
+                                   |
+                            ranked (word, score) tuples
+                                   |
+                                demo.py
+```
+
+The Trie and Bigram model define the candidate universe. The LSTM does not
+generate words; it re-ranks candidates already known to those sources.
 
 ## Project structure
 
-```
+```text
 .
-├── ranker.py            # Hybrid ranker — combines all three models
-├── demo.py              # Live terminal autocomplete demo (curses)
-├── test_ranker.py       # Ranker test cases / sanity checks
-├── setup.py             # Builds the C++ extension (autocomplete_cpp)
-├── requirements.txt
-├── src/                 # C++ sources
-│   ├── trie.cpp / trie.h
-│   ├── bigram.cpp / bigram.h
-│   ├── bindings.cpp     # pybind11 bindings -> autocomplete_cpp module
-│   ├── tokenizer.cpp    # standalone tokenizer demo
-│   ├── trie_test.cpp    # standalone C++ test programs
-│   └── bigram_test.cpp
+├── engine.py                 # Public AutocompleteEngine facade and CharLSTM
+├── ranker.py                 # Trie, Bigram, LSTM, and hybrid scoring
+├── demo.py                   # Live curses terminal consumer
+├── check_engine.py           # Assertion-based engine/ranker regression suite
+├── check_demo.py             # Terminal-free demo integration suite
+├── test_ranker.py            # Exploratory ranker scenarios and score output
+├── save_vocab.py             # Safe vocabulary restore/verification utility
+├── benchmarks/
+│   └── bench_latency.py      # Public-facade per-keystroke benchmark
 ├── notebooks/
-│   └── train_lstm.py    # Trains the character-level LSTM
+│   └── train_lstm.py         # Training and paired artifact persistence
 ├── models/
-│   └── char_lstm.pt     # Trained LSTM weights (committed for convenience)
-└── data/
-    └── corpus.txt       # Pride and Prejudice (Project Gutenberg)
+│   ├── char_lstm.pt          # Trained state dict
+│   └── char_vocab.json       # Character-to-ID mapping paired with the model
+├── src/                      # C++ Trie, Bigram, bindings, and native tests
+├── data/
+│   └── corpus.txt
+├── setup.py
+└── requirements.txt
 ```
 
 ## Setup
 
-Requires Python 3.9+ and a C++17 compiler (clang or g++). The known-good
-development environment is framework Python 3.13.7 on macOS.
+Requires Python 3.9+ and a C++17 compiler. The known-good development
+environment is framework Python 3.13.7 on macOS.
 
-Run every command below from the repository root. The current scripts resolve
-`data/` and `models/` relative to the working directory.
+Run these commands from the repository root with the same interpreter:
 
 ```bash
-# Install dependencies using the same interpreter used for the build
 python3 -m pip install -r requirements.txt
-
-# Build the C++ extension (Trie + Bigram) in place
 python3 setup.py build_ext --inplace
 ```
 
-The build compiles `src/trie.cpp`, `src/bigram.cpp`, and `src/bindings.cpp` into
-an `autocomplete_cpp` module next to the Python files. The compiled binary is
-platform- and Python-version-specific, so it is **not** committed.
+The build produces a platform- and Python-version-specific
+`autocomplete_cpp` extension beside the Python modules. Compiled binaries are
+not committed.
 
-The equivalent direct macOS build command is:
+Equivalent direct macOS build command:
 
 ```bash
 clang++ -O3 -Wall -shared -std=c++17 \
@@ -103,38 +146,53 @@ clang++ -O3 -Wall -shared -std=c++17 \
 ## Running
 
 ```bash
-# Live demo — type and watch suggestions update (press ESC to quit)
+# Live wrapping demo; use UP/DOWN to select, ENTER to accept, and ESC to quit
 python3 demo.py
 
-# Run the ranker test cases
+# Assertion-based behavioral validation
+python3 check_engine.py
+python3 check_demo.py
+
+# Exploratory score output
 python3 test_ranker.py
 
-# Measure per-keystroke ranking latency (simulates real typing, k=50)
+# Per-keystroke public-facade latency
 python3 benchmarks/bench_latency.py
 ```
 
-> The demo uses Python's `curses`, which works on macOS and Linux. On Windows,
-> run it under WSL or install `windows-curses`.
+The demo uses Python's `curses`. On Windows, run it under WSL or install
+`windows-curses`.
 
-The pre-trained LSTM weights (`models/char_lstm.pt`) are included, so the demo
-runs immediately after the build step above.
+## Model and vocabulary artifacts
 
-## Retraining the LSTM (optional)
+`models/char_lstm.pt` stores learned tensors but not the meaning of each
+character ID. `models/char_vocab.json` stores that semantic mapping. Matching
+tensor shapes are not enough: the two files must come from the same training
+run.
+
+The included pretrained pair lets the demo run immediately after building the
+C++ extension.
+
+### Retraining
 
 ```bash
 python3 notebooks/train_lstm.py
 ```
 
-This reads `data/corpus.txt`, trains the character-level LSTM, and overwrites
-`models/char_lstm.pt`. The architecture (`CharLSTM`) must match the copy used in
-`demo.py` / `test_ranker.py` for the saved weights to load.
+The training script reconstructs the current architecture and writes the state
+dict and vocabulary together after every epoch. When resuming, it refuses to
+load a checkpoint whose saved vocabulary differs from the corpus-derived
+mapping.
 
-## Data & licensing
+`python3 save_vocab.py` can restore a missing vocabulary file or verify the
+existing one. It refuses to overwrite an existing mapping with different IDs;
+changed corpora require a fresh paired training run.
 
-- **Project code** is released under the [MIT License](LICENSE).
-- **`data/corpus.txt`** is *Pride and Prejudice* by Jane Austen, obtained from
+## Data and licensing
+
+- Project code is released under the [MIT License](LICENSE).
+- `data/corpus.txt` is *Pride and Prejudice* by Jane Austen, obtained from
   [Project Gutenberg](https://www.gutenberg.org/). The work is in the public
-  domain in the United States; the original Project Gutenberg header and license
-  are retained in the file. If you redistribute the corpus outside the US, check
-  your local copyright laws, and note that the "Project Gutenberg" trademark
-  carries its own terms (see the license text inside the file).
+  domain in the United States; the original Project Gutenberg header and
+  license remain in the file. If redistributing the corpus outside the US,
+  check local copyright law and the trademark terms in the retained license.

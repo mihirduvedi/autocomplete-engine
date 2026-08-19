@@ -1,34 +1,17 @@
-import os, sys, time, statistics
+import statistics
+import sys
+import time
+from pathlib import Path
 
-# Allow running from anywhere: put the repo root (parent of benchmarks/) on the
-# import path and resolve data/model paths relative to it, not the cwd.
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
 
-import torch
-import torch.nn as nn
-from ranker import build_trie, build_bigrams, rank_candidates, tokenize
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-CORPUS_PATH = os.path.join(ROOT, "data/corpus.txt")
-MODEL_PATH = os.path.join(ROOT, "models/char_lstm.pt")
+from engine import AutocompleteEngine
 
-class CharLSTM(nn.Module):
-    def __init__(self, vocab_size, embed_size=64, hidden_size=256, num_layers=2):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_size)
-        self.lstm = nn.LSTM(embed_size, hidden_size, num_layers, batch_first=True)
-        self.fc = nn.Linear(hidden_size, vocab_size)
-    def forward(self, x, hidden=None):
-        x = self.embedding(x); out, hidden = self.lstm(x, hidden); return self.fc(out), hidden
 
-text = open(CORPUS_PATH, encoding='utf-8').read()
-chars = sorted(list(set(text)))
-char_to_idx = {ch: i for i, ch in enumerate(chars)}
-model = CharLSTM(len(chars)); model.load_state_dict(torch.load(MODEL_PATH)); model.eval()
-trie = build_trie(CORPUS_PATH); bigrams = build_bigrams(CORPUS_PATH)
+engine = AutocompleteEngine(candidate_limit=50)
 
-# Simulate typing realistic sentences character-by-character, exactly like demo.py:
-# each keystroke triggers one rank_candidates call with k=50.
 sentences = [
     "mr darcy was very proud",
     "elizabeth could not help",
@@ -36,32 +19,58 @@ sentences = [
     "it is a truth universally",
 ]
 
-def call(typed):
-    words = tokenize(typed)
-    if typed.endswith(" ") or typed == "":
-        prefix = ""; prev = words[-1] if words else ""
-    else:
-        prefix = words[-1] if words else ""; prev = words[-2] if len(words) > 1 else ""
-    if prefix or prev:
-        rank_candidates(prev, typed, prefix, trie, bigrams, model, char_to_idx, k=50)
 
-# warm up (first calls include lazy init / caching)
+def call(typed):
+    return engine.suggest(typed, n=5)
+
+
+def print_summary(label, timings):
+    ordered_timings = sorted(timings)
+    print(label)
+    print(f"  calls:  {len(timings)}")
+    print(f"  min:    {ordered_timings[0]:.1f} ms")
+    print(f"  median: {statistics.median(ordered_timings):.1f} ms")
+    print(f"  mean:   {statistics.mean(ordered_timings):.1f} ms")
+    print(
+        "  p95:    "
+        f"{ordered_timings[int(len(ordered_timings) * 0.95)]:.1f} ms"
+    )
+    print(f"  max:    {ordered_timings[-1]:.1f} ms")
+
+
+# Warm up lazy initialization and caches before measuring keystrokes.
 for _ in range(5):
     call("mr darcy was very pr")
 
-timings = []
-for s in sentences:
+keystroke_timings = []
+for sentence in sentences:
     typed = ""
-    for ch in s:
-        typed += ch
-        t0 = time.perf_counter()
+    for character in sentence:
+        typed += character
+        start = time.perf_counter()
         call(typed)
-        timings.append((time.perf_counter() - t0) * 1000)
+        keystroke_timings.append(
+            (time.perf_counter() - start) * 1000
+        )
 
-timings.sort()
-print(f"keystrokes measured: {len(timings)}")
-print(f"min:    {timings[0]:.1f} ms")
-print(f"median: {statistics.median(timings):.1f} ms")
-print(f"mean:   {statistics.mean(timings):.1f} ms")
-print(f"p95:    {timings[int(len(timings)*0.95)]:.1f} ms")
-print(f"max:    {timings[-1]:.1f} ms")
+print_summary("Per-keystroke latency", keystroke_timings)
+
+accepted_text = "little "
+acceptance_timings = []
+for _ in range(200):
+    start = time.perf_counter()
+    suggestions = call(accepted_text)
+    acceptance_timings.append(
+        (time.perf_counter() - start) * 1000
+    )
+    accepted_text += f"{suggestions[0][0]} "
+
+print_summary("Long-session acceptance latency", acceptance_timings)
+print(
+    "  first 25 mean: "
+    f"{statistics.mean(acceptance_timings[:25]):.1f} ms"
+)
+print(
+    "  last 25 mean:  "
+    f"{statistics.mean(acceptance_timings[-25:]):.1f} ms"
+)
